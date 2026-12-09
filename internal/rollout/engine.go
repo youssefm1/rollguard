@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/youssefm1/rollguard/internal/config"
 	"github.com/youssefm1/rollguard/internal/slo"
 )
 
-// Fleet is where configs get pushed.
+// Fleet is where configs get pushed. The engine calls Apply for many cells
+// at once, so implementations have to be safe for concurrent use, and Apply
+// has to give up when its context is done: that is how a wave gets
+// cancelled and how the per-apply timeout is enforced.
 type Fleet interface {
 	Cells() []string
 	Current(cell string) (config.Config, error)
@@ -44,11 +48,14 @@ type Options struct {
 	GateWindow      int // trip on GateMaxBad bad samples out of GateWindow
 	GateMaxBad      int
 	RecoveryTimeout time.Duration // how long to wait for rolled-back cells to look healthy
+	MaxParallel     int           // most cells being pushed (or reverted) at the same time
+	ApplyTimeout    time.Duration // wall-clock limit on a single Apply call
 	ChangeID        string        // salts cell selection; defaults to the config version
-	OnEvent         func(Event)
+	OnEvent         func(Event)   // always called from the goroutine that called Run
 }
 
-// DefaultOptions is 1/10/50/100 with a 60s bake and 5s samples.
+// DefaultOptions is 1/10/50/100 with a 60s bake and 5s samples, pushing to
+// at most 16 cells at a time with 10s per push.
 func DefaultOptions() Options {
 	return Options{
 		Waves:           DefaultWaves,
@@ -58,6 +65,8 @@ func DefaultOptions() Options {
 		GateWindow:      4,
 		GateMaxBad:      2,
 		RecoveryTimeout: 60 * time.Second,
+		MaxParallel:     16,
+		ApplyTimeout:    10 * time.Second,
 	}
 }
 
@@ -139,6 +148,12 @@ func New(f Fleet, s Signals, c Clock, opts Options) *Engine {
 	if opts.RecoveryTimeout <= 0 {
 		opts.RecoveryTimeout = d.RecoveryTimeout
 	}
+	if opts.MaxParallel <= 0 {
+		opts.MaxParallel = d.MaxParallel
+	}
+	if opts.ApplyTimeout <= 0 {
+		opts.ApplyTimeout = d.ApplyTimeout
+	}
 	if c == nil {
 		c = RealClock{}
 	}
@@ -180,12 +195,13 @@ func (e *Engine) Run(ctx context.Context, cfg config.Config) (Result, error) {
 	emit(Event{Kind: "plan", Cells: len(cells), Detail: fmt.Sprintf("version %s, %d waves", res.Version, len(plan.Waves))})
 
 	onNew := map[string]bool{}
-	var updated []string
+	var updated []string // cells confirmed on the new config, in plan order
+	var dirty []string   // updated, plus cells from a failed wave that may have changed
 	fail := func(wave int, out Outcome, reason string) (Result, error) {
 		res.Outcome = out
 		res.FailedWave = wave
 		res.Reason = reason
-		err := e.rollback(ctx, updated, prev, &res, emit)
+		err := e.rollback(ctx, dirty, prev, &res, emit)
 		return res, err
 	}
 
@@ -197,14 +213,20 @@ func (e *Engine) Run(ctx context.Context, cfg config.Config) (Result, error) {
 		if res.FirstPush.IsZero() {
 			res.FirstPush = e.clock.Now()
 		}
-		for _, c := range w.Cells {
-			if err := e.fleet.Apply(ctx, c, cfg); err != nil {
-				emit(Event{Kind: "apply_error", Wave: w.Index, Detail: fmt.Sprintf("%s: %v", c, err)})
-				return fail(w.Index, RolledBack, fmt.Sprintf("push to %s failed: %v", c, err))
+		push := e.pushWave(ctx, w.Cells, cfg)
+		dirty = append(dirty, push.tried...)
+		if push.failed != "" || ctx.Err() != nil {
+			res.ExposedCells = len(updated) + push.applied
+			if ctx.Err() != nil {
+				return fail(w.Index, Aborted, ctx.Err().Error())
 			}
-			onNew[c] = true
-			updated = append(updated, c)
+			emit(Event{Kind: "apply_error", Wave: w.Index, Detail: fmt.Sprintf("%s: %v", push.failed, push.err)})
+			return fail(w.Index, RolledBack, fmt.Sprintf("push to %s failed: %v", push.failed, push.err))
 		}
+		for _, c := range w.Cells {
+			onNew[c] = true
+		}
+		updated = append(updated, w.Cells...)
 		res.ExposedCells = len(updated)
 		control := others(cells, onNew)
 
@@ -237,6 +259,98 @@ func (e *Engine) Run(ctx context.Context, cfg config.Config) (Result, error) {
 	res.Outcome = Completed
 	emit(Event{Kind: "complete", Cells: len(updated), Detail: "version " + res.Version + " on every cell"})
 	return res, nil
+}
+
+// pushResult is what happened to one wave's pushes.
+type pushResult struct {
+	tried   []string // every cell Apply was called for, in wave order
+	applied int      // how many of those returned nil
+	failed  string   // the cell that broke the wave, "" if none did
+	err     error
+}
+
+// pushWave applies cfg to a wave's cells, MaxParallel at a time, and waits
+// for every push it started before returning.
+//
+// The first failure cancels the rest of the wave: pushes in flight are
+// interrupted through their context and cells not started yet are skipped.
+// The same happens if the caller cancels ctx.
+//
+// tried is the set the caller has to roll back. It includes cells whose
+// Apply returned an error, because a push that timed out or was cancelled
+// may still have landed. Putting a cell back on the config it already has
+// is harmless, missing one that changed is not.
+func (e *Engine) pushWave(ctx context.Context, cells []string, cfg config.Config) pushResult {
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// One slot per cell, each written by a single goroutine and read only
+	// after fanOut returns, so no lock. Indexing by position also keeps the
+	// result in wave order no matter which push finishes first.
+	tried := make([]bool, len(cells))
+	errs := make([]error, len(cells))
+	fanOut(wctx, e.opts.MaxParallel, len(cells), func(i int) {
+		tried[i] = true
+		if errs[i] = e.apply(wctx, cells[i], cfg); errs[i] != nil {
+			cancel()
+		}
+	})
+
+	var res pushResult
+	for i, c := range cells {
+		if !tried[i] {
+			continue
+		}
+		res.tried = append(res.tried, c)
+		err := errs[i]
+		switch {
+		case err == nil:
+			res.applied++
+		case res.err == nil, errors.Is(res.err, context.Canceled) && !errors.Is(err, context.Canceled):
+			// Blame the push that actually failed, not the ones that were
+			// cancelled because of it.
+			res.failed, res.err = c, err
+		}
+	}
+	return res
+}
+
+// apply is one Apply call with the per-apply timeout on it.
+func (e *Engine) apply(ctx context.Context, cell string, cfg config.Config) error {
+	actx, cancel := context.WithTimeout(ctx, e.opts.ApplyTimeout)
+	defer cancel()
+	err := e.fleet.Apply(actx, cell, cfg)
+	if err != nil && ctx.Err() == nil && actx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("timed out after %v: %w", e.opts.ApplyTimeout, err)
+	}
+	return err
+}
+
+// fanOut calls fn(0..n-1) on up to limit goroutines and returns once every
+// call it started has returned. It stops starting new calls when ctx is
+// done; it is up to fn to notice ctx and return early.
+func fanOut(ctx context.Context, limit, n int, fn func(i int)) {
+	sem := make(chan struct{}, limit)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for i := 0; i < n; i++ {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		// select picks at random when a slot frees up at the same moment
+		// ctx is cancelled, so check again before starting.
+		if ctx.Err() != nil {
+			return
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			fn(i)
+		}(i)
+	}
 }
 
 // rollback puts every updated cell back on the config it had before the
