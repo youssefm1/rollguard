@@ -29,9 +29,23 @@ config ──▶  (schema)  ──▶  (1% of cells) ──▶  canary vs contro
 - **Watch.** Every interval (default 5s) the engine samples error rate and p99 for the updated cells (canary) and the rest (control). A sample is bad only if it breaks the absolute SLO *and* is meaningfully worse than control (2x errors, 1.5x latency). The relative check means a fleet-wide upstream outage won't roll back an unrelated change. On the final wave there's no control left, so only the absolute SLO applies.
 - **Gate.** One noisy sample shouldn't roll anything back. The gate trips on 2 bad samples out of the last 4.
 - **Rollback.** Revert every updated cell to the exact config it had before (per-cell snapshots, so mixed fleets work), all at once with no waves on the way back. Rollback ignores cancellation of the caller's context. Then it watches the reverted cells until they match control again, or flags them as not recovered.
-- **Apply failures and cancellation** roll back too. A rollout either finishes or leaves the fleet where it started.
+- **Apply failures and cancellation** roll back too. A rollout either finishes or leaves the fleet where it started. The details are in the next section.
 
 Every step goes into an event log (`-events out.jsonl`), which is the audit trail.
+
+## Concurrency and failure
+
+Pushing to one cell is a network call, so a wave pushes to its cells in parallel. Everything else (planning, baking, sampling, the gate) stays on the one goroutine that called `Run`. That keeps the event log ordered, and it is why the fake clock needs no locking.
+
+- **Bounded.** At most `MaxParallel` pushes are in flight (default 16). It's a buffered channel used as a semaphore plus a `WaitGroup`, about 20 lines in `fanOut`. Results go into a slice with one slot per cell, so there's no shared map to lock and the outcome doesn't depend on which push finishes first.
+- **Timeout per push.** Each `Apply` gets its own deadline (`ApplyTimeout`, default 10s). A hung cell fails the wave after 10s instead of stalling it forever. This one is wall-clock time, not the fake clock, because it bounds real I/O.
+- **First failure stops the wave.** When a push fails, the wave's context is cancelled: pushes in flight are interrupted and cells not started yet are skipped. The engine waits for every push it started before moving on, so nothing is still running in the background when `Run` returns. Cancelling the caller's context mid-wave does the same thing and ends as `aborted`.
+- **What gets rolled back.** Every cell a push was *started* for, not only the ones that returned success. A push that timed out or got cancelled may have landed anyway, and the engine can't tell. Reverting a cell that never changed is a no-op, missing one that did change is an incident, so it reverts both.
+- **Rollback is parallel too, but doesn't stop.** Same worker limit and per-push timeout. It runs on a context detached from the caller's (`context.WithoutCancel`), so ctrl-C during a rollback doesn't leave the fleet half reverted. One failed revert doesn't cancel the others: each cell gets one retry, and every cell that still failed is named in the error `Run` returns (`errors.Join`). That error is the "page a human" case, since those cells are in an unknown state.
+
+The catch is that all of this relies on `Fleet.Apply` returning when its context is done. Go can't kill a goroutine from outside, so an `Apply` that ignores its context can still hang a wave. The interface comment says so.
+
+The tests for this are in `internal/rollout/concurrency_test.go`: a failure in the middle of a wave, cancel in the middle of a wave, a hung cell, cancel during rollback, and a rollback where some cells won't revert. CI runs everything with `-race`.
 
 ## Try it
 
