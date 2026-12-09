@@ -353,9 +353,14 @@ func fanOut(ctx context.Context, limit, n int, fn func(i int)) {
 	}
 }
 
-// rollback puts every updated cell back on the config it had before the
+// rollback puts every cell in updated back on the config it had before the
 // rollout, all at once (no waves on the way back), then watches until they
 // look healthy again.
+//
+// Reverts run MaxParallel at a time. Unlike a wave, one failure does not
+// stop the others: every cell gets its attempt and one retry, each under
+// the apply timeout, and every cell that still failed is in the returned
+// error.
 func (e *Engine) rollback(ctx context.Context, updated []string, prev map[string]config.Config, res *Result, emit func(Event)) error {
 	if len(updated) == 0 {
 		return nil
@@ -363,22 +368,23 @@ func (e *Engine) rollback(ctx context.Context, updated []string, prev map[string
 	emit(Event{Kind: "rollback", Cells: len(updated), Detail: "reverting " + preview(updated)})
 	res.RolledBackAt = e.clock.Now()
 
-	// Rollback has to finish even if the caller's context is gone.
+	// Rollback has to finish even if the caller's context is gone. That
+	// also means fanOut never stops early here.
 	rctx := context.WithoutCancel(ctx)
-	var errs []error
-	for i := len(updated) - 1; i >= 0; i-- {
+	errs := make([]error, len(updated)) // one slot per cell, same as pushWave
+	fanOut(rctx, e.opts.MaxParallel, len(updated), func(i int) {
 		c := updated[i]
-		err := e.fleet.Apply(rctx, c, prev[c])
+		err := e.apply(rctx, c, prev[c])
 		if err != nil {
-			err = e.fleet.Apply(rctx, c, prev[c]) // one retry
+			err = e.apply(rctx, c, prev[c]) // one retry
 		}
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", c, err))
+			errs[i] = fmt.Errorf("%s: %w", c, err)
 		}
-	}
-	if len(errs) > 0 {
-		emit(Event{Kind: "rollback_error", Detail: errors.Join(errs...).Error()})
-		return fmt.Errorf("rollback incomplete: %w", errors.Join(errs...))
+	})
+	if err := errors.Join(errs...); err != nil {
+		emit(Event{Kind: "rollback_error", Detail: err.Error()})
+		return fmt.Errorf("rollback incomplete: %w", err)
 	}
 
 	reverted := map[string]bool{}
