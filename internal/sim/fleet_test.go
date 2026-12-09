@@ -2,6 +2,7 @@ package sim
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,5 +48,72 @@ func TestFleetSampleAndApply(t *testing.T) {
 	}
 	if err := f.Apply(context.Background(), "nope", base); err == nil {
 		t.Fatal("unknown cell accepted")
+	}
+}
+
+// Pushes, reads and ticks all at once. Mostly here for the race detector.
+func TestFleetConcurrentUse(t *testing.T) {
+	f := NewFleet(20, []string{"r1", "r2"}, base, DefaultModel, 7)
+	ids := f.Cells()
+	bad := base.With("upstream_timeout_ms", 50)
+
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		go func(i int, id string) {
+			defer wg.Done()
+			for n := 0; n < 50; n++ {
+				cfg := base
+				if (i+n)%2 == 0 {
+					cfg = bad
+				}
+				if err := f.Apply(context.Background(), id, cfg); err != nil {
+					t.Error(err)
+				}
+				if _, err := f.Current(id); err != nil {
+					t.Error(err)
+				}
+				f.Effect(id)
+			}
+		}(i, id)
+	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for n := 0; n < 50; n++ {
+			f.Step(time.Second)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for n := 0; n < 50; n++ {
+			f.Sample(f.Cells(), 5*time.Second)
+		}
+	}()
+	wg.Wait()
+
+	// every goroutine's last push was n=49, so odd cells end on bad
+	for i, id := range ids {
+		got, _ := f.Current(id)
+		want := base
+		if (i+49)%2 == 0 {
+			want = bad
+		}
+		if got.Version() != want.Version() {
+			t.Errorf("%s ended on %s, want %s", id, got.Version(), want.Version())
+		}
+	}
+}
+
+func TestApplyAfterCancelDoesNothing(t *testing.T) {
+	f := NewFleet(1, nil, base, DefaultModel, 7)
+	id := f.Cells()[0]
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := f.Apply(ctx, id, base.With("retries", 3)); err != context.Canceled {
+		t.Fatalf("err = %v", err)
+	}
+	if got, _ := f.Current(id); got.Version() != base.Version() {
+		t.Fatal("cancelled push still changed the cell")
 	}
 }

@@ -96,6 +96,12 @@ type Cell struct {
 }
 
 // Fleet is a set of cells. It implements rollout.Fleet and rollout.Signals.
+//
+// Every method is safe to call from any goroutine. mu covers everything
+// that changes after NewFleet, including the rng, and nothing blocks while
+// holding it. Configs are shared between cells and callers without copying,
+// which is fine as long as nobody writes to a Config's Values after handing
+// it over (config.With always copies).
 type Fleet struct {
 	mu       sync.Mutex
 	model    Model
@@ -160,8 +166,12 @@ func (f *Fleet) Current(id string) (config.Config, error) {
 	return c.cfg, nil
 }
 
-// Apply pushes a config to one cell. Takes effect on the next tick.
-func (f *Fleet) Apply(_ context.Context, id string, cfg config.Config) error {
+// Apply pushes a config to one cell. Takes effect on the next tick. A push
+// whose context is already done does nothing.
+func (f *Fleet) Apply(ctx context.Context, id string, cfg config.Config) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c, ok := f.byID[id]
