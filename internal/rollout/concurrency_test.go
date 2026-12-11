@@ -365,3 +365,65 @@ func TestRollbackReportsEveryFailedCell(t *testing.T) {
 		t.Fatalf("versions after failed rollback: %v", v)
 	}
 }
+
+// Cancel lands two seconds into a five second sample interval. The rollback
+// should start right there, not after the interval runs out.
+func TestCancelDuringBakeDoesNotWaitOutTheInterval(t *testing.T) {
+	f, c, opts := setup(t, 100, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var cancelAt, rollbackAt time.Time
+	ticksInWave2 := 0
+	inWave2 := false
+	c.OnTick(func(now time.Time) {
+		if !inWave2 || !cancelAt.IsZero() {
+			return
+		}
+		if ticksInWave2++; ticksInWave2 == 7 { // one full sample, then 2s more
+			cancelAt = now
+			cancel()
+		}
+	})
+	opts.OnEvent = func(ev rollout.Event) {
+		switch {
+		case ev.Kind == "push" && ev.Wave == 2:
+			inWave2 = true
+		case ev.Kind == "rollback":
+			rollbackAt = ev.At
+		}
+	}
+
+	res, err := rollout.New(f, f, c, opts).Run(ctx, base.With("log_level", "warn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != rollout.Aborted || res.FailedWave != 2 {
+		t.Fatalf("outcome %s wave %d", res.Outcome, res.FailedWave)
+	}
+	if cancelAt.IsZero() || !rollbackAt.Equal(cancelAt) {
+		t.Errorf("cancelled at %v, rollback started at %v", cancelAt, rollbackAt)
+	}
+	if !res.Recovered {
+		t.Error("recovery watch should still run after an abort")
+	}
+	if v := versions(t, f); v[base.Version()] != 100 {
+		t.Fatalf("not rolled back after cancel: %v", v)
+	}
+}
+
+func TestRealClockSleepStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	start := time.Now()
+	err := rollout.RealClock{}.Sleep(ctx, time.Minute)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("took %v to notice the cancel", took)
+	}
+	if err := (rollout.RealClock{}).Sleep(context.Background(), time.Millisecond); err != nil {
+		t.Fatalf("uncancelled sleep returned %v", err)
+	}
+}

@@ -18,7 +18,7 @@ func setup(t *testing.T, n int, seed int64) (*sim.Fleet, *sim.Clock, rollout.Opt
 	f := sim.NewFleet(n, []string{"a", "b"}, base, sim.DefaultModel, seed)
 	c := sim.NewClock(time.Second)
 	c.OnTick(func(time.Time) { f.Step(c.Step()) })
-	c.Sleep(10 * time.Second)
+	c.Advance(10 * time.Second)
 	opts := rollout.DefaultOptions()
 	opts.Bake = 30 * time.Second
 	return f, c, opts

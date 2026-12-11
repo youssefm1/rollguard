@@ -39,7 +39,7 @@ Pushing to one cell is a network call, so a wave pushes to its cells in parallel
 
 - **Bounded.** At most `MaxParallel` pushes are in flight (default 16). It's a buffered channel used as a semaphore plus a `WaitGroup`, about 20 lines in `fanOut`. Results go into a slice with one slot per cell, so there's no shared map to lock and the outcome doesn't depend on which push finishes first.
 - **Timeout per push.** Each `Apply` gets its own deadline (`ApplyTimeout`, default 10s). A hung cell fails the wave after 10s instead of stalling it forever. This one is wall-clock time, not the fake clock, because it bounds real I/O.
-- **First failure stops the wave.** When a push fails, the wave's context is cancelled: pushes in flight are interrupted and cells not started yet are skipped. The engine waits for every push it started before moving on, so nothing is still running in the background when `Run` returns. Cancelling the caller's context mid-wave does the same thing and ends as `aborted`.
+- **First failure stops the wave.** When a push fails, the wave's context is cancelled: pushes in flight are interrupted and cells not started yet are skipped. The engine waits for every push it started before moving on, so nothing is still running in the background when `Run` returns. Cancelling the caller's context mid-wave does the same thing and ends as `aborted`. Cancelling during a bake is noticed right away too: `Clock.Sleep` takes the context and returns early, so the rollback doesn't wait for the next sample.
 - **What gets rolled back.** Every cell a push was *started* for, not only the ones that returned success. A push that timed out or got cancelled may have landed anyway, and the engine can't tell. Reverting a cell that never changed is a no-op, missing one that did change is an incident, so it reverts both.
 - **Rollback is parallel too, but doesn't stop.** Same worker limit and per-push timeout. It runs on a context detached from the caller's (`context.WithoutCancel`), so ctrl-C during a rollback doesn't leave the fleet half reverted. One failed revert doesn't cancel the others: each cell gets one retry, and every cell that still failed is named in the error `Run` returns (`errors.Join`). That error is the "page a human" case, since those cells are in an unknown state.
 
@@ -92,6 +92,8 @@ make graphs                                                   # regenerate docs/
 ```
 
 `push` exits 3 when the rollout gets rolled back, so it can gate a pipeline.
+
+By default `push` runs on fake time and finishes instantly. With `-realtime` it runs on the wall clock, and ctrl-C then aborts it like a real one: the rollout stops where it is, every cell that got the new config goes back, and it exits 3. A second ctrl-C kills the process without waiting for the rollback.
 
 ## The simulator
 

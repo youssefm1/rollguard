@@ -27,17 +27,32 @@ type Signals interface {
 	Sample(cells []string, window time.Duration) slo.Sample
 }
 
-// Clock lets the demo and tests run on fake time.
+// Clock lets the demo and tests run on fake time. Sleep returns early with
+// ctx's error if ctx is done before d has passed.
 type Clock interface {
 	Now() time.Time
-	Sleep(d time.Duration)
+	Sleep(ctx context.Context, d time.Duration) error
 }
 
 // RealClock is the wall clock.
 type RealClock struct{}
 
-func (RealClock) Now() time.Time        { return time.Now() }
-func (RealClock) Sleep(d time.Duration) { time.Sleep(d) }
+func (RealClock) Now() time.Time { return time.Now() }
+
+func (RealClock) Sleep(ctx context.Context, d time.Duration) error {
+	// check first: select picks at random if the timer is also ready
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // Options controls pacing and what counts as a bad wave.
 type Options struct {
@@ -232,10 +247,11 @@ func (e *Engine) Run(ctx context.Context, cfg config.Config) (Result, error) {
 
 		gate := slo.NewGate(e.opts.GateWindow, e.opts.GateMaxBad)
 		for waited := time.Duration(0); waited < e.opts.Bake; waited += e.opts.Interval {
-			if ctx.Err() != nil {
-				return fail(w.Index, Aborted, ctx.Err().Error())
+			// Sleep comes back early on cancel, so an abort doesn't sit
+			// out the rest of the interval before rolling back.
+			if err := e.clock.Sleep(ctx, e.opts.Interval); err != nil {
+				return fail(w.Index, Aborted, err.Error())
 			}
-			e.clock.Sleep(e.opts.Interval)
 			can := e.signals.Sample(updated, e.opts.Interval)
 			ctl := e.signals.Sample(control, e.opts.Interval)
 			v := e.opts.Objective.Compare(can, ctl)
@@ -394,7 +410,9 @@ func (e *Engine) rollback(ctx context.Context, updated []string, prev map[string
 	control := others(e.fleet.Cells(), reverted)
 	good := 0
 	for waited := time.Duration(0); waited < e.opts.RecoveryTimeout; waited += e.opts.Interval {
-		e.clock.Sleep(e.opts.Interval)
+		// rctx again: the watch is part of the rollback, and rctx is never
+		// done so there is no error to handle.
+		_ = e.clock.Sleep(rctx, e.opts.Interval)
 		can := e.signals.Sample(updated, e.opts.Interval)
 		ctl := e.signals.Sample(control, e.opts.Interval)
 		v := e.opts.Objective.Compare(can, ctl)

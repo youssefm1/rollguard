@@ -32,7 +32,7 @@ func TestFleetSampleAndApply(t *testing.T) {
 	f := NewFleet(10, []string{"r1", "r2"}, base, DefaultModel, 7)
 	clock := NewClock(time.Second)
 	clock.OnTick(func(time.Time) { f.Step(clock.Step()) })
-	clock.Sleep(5 * time.Second)
+	clock.Advance(5 * time.Second)
 
 	ids := f.Cells()
 	s := f.Sample(ids[:2], 5*time.Second)
@@ -42,7 +42,7 @@ func TestFleetSampleAndApply(t *testing.T) {
 	if err := f.Apply(context.Background(), ids[0], base.With("upstream_timeout_ms", 50)); err != nil {
 		t.Fatal(err)
 	}
-	clock.Sleep(5 * time.Second)
+	clock.Advance(5 * time.Second)
 	if bad, good := f.Sample(ids[:1], 5*time.Second), f.Sample(ids[1:], 5*time.Second); bad.ErrorRate() < 10*good.ErrorRate() {
 		t.Fatalf("bad cell %.4f vs good %.4f", bad.ErrorRate(), good.ErrorRate())
 	}

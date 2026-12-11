@@ -193,12 +193,12 @@ func Execute(sc Scenario, p Params, label string) (Run, error) {
 	}
 	eng := rollout.New(fleet, fleet, clock, opts)
 
-	clock.Sleep(p.Lead)
+	clock.Advance(p.Lead)
 	res, err := eng.Run(context.Background(), next)
 	if err != nil {
 		return run, fmt.Errorf("%s: %w", label, err)
 	}
-	clock.Sleep(p.Tail)
+	clock.Advance(p.Tail)
 
 	run.Result = res
 	since := func(t time.Time) float64 {
