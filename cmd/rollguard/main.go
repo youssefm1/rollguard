@@ -9,10 +9,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/youssefm1/rollguard/internal/config"
@@ -25,7 +27,7 @@ const usage = `rollguard: progressive config rollout with SLO-based rollback
 
 usage:
   rollguard demo  [-scenario timeout|latency|safe|all] [-out dir] [-seed n] [-cells n] [-quiet]
-  rollguard push  -config new.json [-cells n] [-waves 1,10,50,100] [-bake 60s] [-events out.jsonl]
+  rollguard push  -config new.json [-cells n] [-waves 1,10,50,100] [-bake 60s] [-events out.jsonl] [-realtime]
   rollguard plan  [-cells n] [-waves 1,10,50,100] [-change id]
   rollguard check -config new.json
 `
@@ -153,6 +155,7 @@ func cmdPush(args []string) error {
 	bake := fs.Duration("bake", 60*time.Second, "watch time per wave")
 	events := fs.String("events", "", "write the event log here (JSONL)")
 	seed := fs.Int64("seed", 1, "random seed")
+	realtime := fs.Bool("realtime", false, "run on the wall clock instead of fake time")
 	fs.Parse(args)
 	if *path == "" {
 		return fmt.Errorf("push needs -config")
@@ -173,6 +176,14 @@ func cmdPush(args []string) error {
 	fleet := sim.NewFleet(*cells, demo.DefaultParams().Regions, demo.Baseline, sim.DefaultModel, *seed)
 	clock.OnTick(func(time.Time) { fleet.Step(clock.Step()) })
 	clock.Advance(10 * time.Second)
+	clock.Realtime(*realtime)
+
+	// ctrl-C aborts the rollout and rolls back whatever already went out.
+	// After the first signal the handler is removed, so a second ctrl-C
+	// kills the process the normal way if the rollback itself is stuck.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
 
 	fmt.Printf("rolling out %s (%s)\n", cfg.Name, cfg.Version())
 	for _, ch := range config.Diff(demo.Baseline, cfg) {
@@ -182,7 +193,7 @@ func cmdPush(args []string) error {
 	opts.Waves = pcts
 	opts.Bake = *bake
 	opts.OnEvent = func(ev rollout.Event) { printEvent(clock.Elapsed(), ev) }
-	res, err := rollout.New(fleet, fleet, clock, opts).Run(context.Background(), cfg)
+	res, err := rollout.New(fleet, fleet, clock, opts).Run(ctx, cfg)
 	if *events != "" {
 		if werr := writeEvents(*events, res.Events); werr != nil {
 			return werr
