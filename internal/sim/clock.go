@@ -1,15 +1,22 @@
 package sim
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // Clock is a fake clock. Sleep advances time in fixed steps and runs every
 // tick hook at each step, so traffic gets generated while the rollout
 // engine "waits".
+//
+// It is not safe for concurrent use. The engine only touches the clock
+// from the goroutine that called Run.
 type Clock struct {
-	now   time.Time
-	start time.Time
-	step  time.Duration
-	hooks []func(now time.Time)
+	now      time.Time
+	start    time.Time
+	step     time.Duration
+	hooks    []func(now time.Time)
+	realtime bool
 }
 
 // NewClock starts at a fixed instant and ticks every step.
@@ -33,13 +40,51 @@ func (c *Clock) Offset(t time.Time) time.Duration { return t.Sub(c.start) }
 // Step is the tick size.
 func (c *Clock) Step() time.Duration { return c.step }
 
-// Sleep advances the clock by d, rounded up to whole steps.
-func (c *Clock) Sleep(d time.Duration) {
-	for d > 0 {
-		c.now = c.now.Add(c.step)
-		for _, h := range c.hooks {
-			h(c.now)
+// Realtime makes Sleep take as long as it says: every step waits one step
+// of wall-clock time before ticking. Advance is not affected.
+func (c *Clock) Realtime(on bool) { c.realtime = on }
+
+// Advance moves the clock forward by d, rounded up to whole steps, without
+// waiting. Use it to drive the simulation from outside a rollout.
+func (c *Clock) Advance(d time.Duration) {
+	for ; d > 0; d -= c.step {
+		c.tick()
+	}
+}
+
+// Sleep is Advance that can be interrupted. It checks ctx before every
+// step and returns its error as soon as it is done, leaving the clock at
+// the last step that ran.
+func (c *Clock) Sleep(ctx context.Context, d time.Duration) error {
+	for ; d > 0; d -= c.step {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		d -= c.step
+		if c.realtime {
+			if err := wait(ctx, c.step); err != nil {
+				return err
+			}
+		}
+		c.tick()
+	}
+	return nil
+}
+
+func (c *Clock) tick() {
+	c.now = c.now.Add(c.step)
+	for _, h := range c.hooks {
+		h(c.now)
+	}
+}
+
+// wait blocks for d of real time, or until ctx is done.
+func wait(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }

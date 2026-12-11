@@ -172,7 +172,7 @@ func cmdPush(args []string) error {
 	clock := sim.NewClock(time.Second)
 	fleet := sim.NewFleet(*cells, demo.DefaultParams().Regions, demo.Baseline, sim.DefaultModel, *seed)
 	clock.OnTick(func(time.Time) { fleet.Step(clock.Step()) })
-	clock.Sleep(10 * time.Second)
+	clock.Advance(10 * time.Second)
 
 	fmt.Printf("rolling out %s (%s)\n", cfg.Name, cfg.Version())
 	for _, ch := range config.Diff(demo.Baseline, cfg) {
